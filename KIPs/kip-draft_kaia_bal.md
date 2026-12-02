@@ -142,25 +142,7 @@ bal_hash = keccak256(rlp(bal))
 
 The BAL of a block that changes nothing encodes to `0xc0`, and its hash is `0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347`.
 
-A node uses a BAL it did not produce only after three checks. A BAL that fails any of them is invalid.
-
-- **Form.** The BAL MUST follow the rules in Definition: the sort orders, no slot without a change, and an empty `StorageReads`. A decoder MUST reject a BAL that does not.
-- **Size.** For a block from `FORK_BLOCK`, the BAL MUST have at most `32,768` write entries. Each account in the BAL counts as one entry, and each slot in its `StorageChanges` counts as one more, however many steps changed it. The value is provisional: the largest BAL on Kairos up to block 143,188,913, reads included, had 21,138 entries. It is fixed once every block before `FORK_BLOCK` is checked to stay within it.
-- **Hash.** Its hash MUST equal a BAL hash the node trusts for the block. The state root is not enough: it proves only the end state, and two BALs with different values after intermediate steps can give the same root.
-
-Until the node has a trusted BAL hash for the block, it MUST NOT use the BAL. A node trusts the BAL hash of a block from one of these sources:
-
-1. **Its own production**: the node executed the block and produced the BAL.
-2. **The Kaia Foundation**: BAL hashes that the foundation publishes through a trusted channel. For example, the foundation can sign a list of BAL hashes and ship it in the client release package. How the list is built, signed, and shipped is not part of this KIP.
-3. **The block header**: from `FORK_BLOCK`, the header commits the BAL hash, as defined below.
-
-#### From FORK_BLOCK
-
-From the hard fork block `FORK_BLOCK` (to be set), the following are consensus rules. They are the only part of this KIP that needs a hard fork. Everything else applies as soon as a node implements it, for every block from block `1`.
-
-- **Header field.** The block header includes a new field `BlockAccessListHash`, the BAL hash of the block. It is appended after `VRank`, the last field of the header ([KIP-227](#references)), and is RLP-encoded like the other optional fields added at hard forks.
-- **Block validity.** A node that executes a block produces its BAL. The block is valid only if the hash of that BAL equals `BlockAccessListHash`, and the BAL passes the Size check.
-- **Block production.** A block producer leaves out a transaction that would make the BAL cross the entry limit.
+**Header.** A header that has `BlockAccessListHash` commits the BAL hash of its block, and header validation includes the BAL: the block is valid only if the BAL that executing it produces passes the checks below and its hash equals `BlockAccessListHash`. A block producer leaves out a transaction that would make the BAL fail the Size check. The field is appended after `VRank`, the last field of the header ([KIP-227](#references)), and is RLP-encoded like the other optional fields added at hard forks.
 
 ```go
 type Header struct {
@@ -175,6 +157,18 @@ type Header struct {
     BlockAccessListHash common.Hash  // New field
 }
 ```
+
+**Before the hard fork.** Headers have `BlockAccessListHash` from the hard fork block `FORK_BLOCK` (to be set). This is the only part of this KIP that needs a hard fork; everything else applies as soon as a node implements it, for every block from block `1`. For a block before `FORK_BLOCK`, the state root does not prove the BAL: it proves only the end state, and two BALs with different values after intermediate steps can give the same root. A node therefore uses such a BAL only if it passes the checks below and one of the following holds:
+
+1. **Its own production**: the node executed the block and produced the BAL.
+2. **The Kaia Foundation**: the hash of the BAL equals one that the foundation publishes through a trusted channel. For example, the foundation can sign a list of BAL hashes and ship it in the client release package. How the list is built, signed, and shipped is not part of this KIP.
+
+As a sanity check, a node that applies a BAL instead of executing the block SHOULD check that the resulting state root equals the one in the header.
+
+**Checks.** A BAL that fails either check is invalid:
+
+- **Form.** The BAL MUST follow the rules in Definition: the sort orders, no slot without a change, and an empty `StorageReads`. A decoder MUST reject a BAL that does not.
+- **Size.** For a block from `FORK_BLOCK`, the BAL MUST have at most `32,768` write entries. Each account in the BAL counts as one entry, and each slot in its `StorageChanges` counts as one more, however many steps changed it. The value is provisional: the largest BAL on Kairos up to block 143,188,913, reads included, had 21,138 entries. It is fixed once every block before `FORK_BLOCK` is checked to stay within it.
 
 ### Propagation
 
@@ -215,7 +209,7 @@ JSON-RPC stays compatible with Ethereum tools:
 
 ### Foundation hashes
 
-Blocks before `FORK_BLOCK` never commit their BAL, so a node that did not execute them cannot check their intermediate values. This matters for the history node ([Kaia history node KIP](#references)), which Kaia intends as the default node: it keeps the BAL of every block from block `1` and answers state queries at any past block from the current state and these BALs, without past state tries. Such a node can take past BALs from peers instead of executing from genesis only if it trusts their hashes. The foundation already ships the client, so a hash list in the same release adds no new trust. From `FORK_BLOCK` the header commits the hash, and neither source is needed.
+Blocks before `FORK_BLOCK` never commit their BAL, so a node that did not execute them cannot check their intermediate values. This matters for a node that keeps the BAL of every block from block `1` and answers state queries at any past block from the current state and these BALs, without past state tries. Such a node can take past BALs from peers instead of executing from genesis only if it trusts their hashes. The foundation already ships the client, so a hash list in the same release adds no new trust. From `FORK_BLOCK` the header commits the hash, and neither source is needed.
 
 ## Backwards Compatibility
 
@@ -245,7 +239,6 @@ The index of a step is what EIP-7928 and the implementation call the block acces
 ## References
 
 - [KIP-227: Candidate and Validator Evaluation](https://kips.kaia.io/KIPs/kip-227).
-- [Kaia history node KIP](./kip-draft_kaia_history_node.md) (draft).
 - [EIP-7928: Block-Level Access Lists](https://eips.ethereum.org/EIPS/eip-7928), as of commit `d4c575521d99ec881a444ab3af604e684b5f0743`.
 
 ## Copyright
