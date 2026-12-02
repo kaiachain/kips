@@ -37,7 +37,7 @@ These rules apply from `FORK_BLOCK`, the first block of the hard fork that activ
 
 ### Definition
 
-A proposer sends a block as a sequence of `ProposalFragment` messages, each in the consensus message envelope that carries the signature of the sender, as other KaiaBFT messages are:
+A proposer sends a block as a sequence of `ProposalFragment` messages, a KaiaBFT message with code `5`, each in the consensus message envelope that carries the signature of the sender, as other KaiaBFT messages are. It sends at least one fragment, even for a block without transactions, and sends them all again in a new `view`:
 
 ```go
 type ProposalFragment struct {
@@ -46,7 +46,7 @@ type ProposalFragment struct {
     Last    bool                 // whether it is the last fragment
     Context *BlockContext        // in the fragment with Index 0 only
     Txs     []*types.Transaction // the next transactions of the block, in block order
-    BAL     BlockAccessList      // the part of the full BAL made by these steps, if the BAL KIP is active
+    BAL     []byte               // RLP-encoded BAL data, if the BAL KIP is active
 }
 ```
 
@@ -61,15 +61,15 @@ type BlockContext struct {
 
 A node MAY pre-execute the transactions of the fragments before `PRE-PREPARE` arrives, with `Context` and the other header fields that it derives from the parent block and the proposer.
 
-If the [Kaia block access list KIP](#references) (BAL KIP) is active, `BAL` holds the changes of the steps in the fragment, and the reads first made in those steps. The first fragment also holds step `0`, and the last fragment holds step `n+1`. Merging the `BAL` of every fragment and then dropping the reads of what the block writes gives the full BAL, so the proposer does not send `FullBAL` separately.
+If the [Kaia block access list KIP](#references) (BAL KIP) is active, `BAL` holds BAL data, as that KIP defines it. Its content, and how it is split across fragments, is left to implementations, and validators agree only on the hash of the full BAL in `PRE-PREPARE`.
 
 A node that receives fragments MAY prepare the block before `PRE-PREPARE` arrives, for example by checking signatures and loading state. It MUST NOT vote before `PRE-PREPARE` arrives.
 
 ### Validation
 
-1. A validator assembles the block from the fragments as they arrive, in index order. It accepts only fragments signed by the proposer of their `view`, up to the block size limit in total.
-2. After the last fragment, the proposer sends `PRE-PREPARE` with the block with an empty transaction list. The block hash is the hash of the header, so it does not change.
-3. A validator that has every fragment up to the last one puts their transactions into the block and validates it as before. It also checks that the header holds the values of `Context`, and, if the BAL KIP is active, that the merged `BAL` gives the full BAL whose hash is in `PRE-PREPARE`.
+1. A validator assembles the block from the fragments as they arrive, in index order. It accepts only fragments signed by the proposer of their `view`, at most one for each index and none after the last, with transactions and BAL data of at most `11,534,336` bytes in total for one `view`.
+2. After the last fragment, the proposer sends `PRE-PREPARE` with the block with an empty transaction list; one with transactions is invalid. The block hash is the hash of the header, so it does not change.
+3. A validator that has every fragment up to the last one puts their transactions into the block and validates it as before. It also checks that the header holds the values of `Context`.
 4. A validator missing any fragment handles the proposal as not received, and the round changes as usual.
 
 ## Rationale
@@ -90,7 +90,7 @@ This KIP changes the consensus messages from `FORK_BLOCK` and needs the hard for
 
 - **Withheld fragments.** A proposer can withhold fragments from some or all validators. They handle the proposal as not received, as when a proposer withholds `PRE-PREPARE`.
 - **Mismatched fragments.** Fragments that do not match the header waste the work done on them, but validators vote only on `PRE-PREPARE`.
-- **Size.** A proposer can send fragments and never send `PRE-PREPARE`. Validators accept fragments of a round only up to the block size limit, so this costs them at most one block of work.
+- **Size.** A proposer can send fragments and never send `PRE-PREPARE`. Validators accept at most `11,534,336` bytes of fragments for one `view`, so this costs them at most one proposal of work.
 
 ## References
 

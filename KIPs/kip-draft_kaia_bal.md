@@ -13,7 +13,7 @@ requires: 227
 
 ## Abstract
 
-This KIP defines the Kaia block access list (BAL): the changes a block makes to the state, step by step. It follows [EIP-7928](#references), adds the Kaia account fields and account resets, and leaves out the reads. It also defines how a node validates a BAL it did not produce and how nodes exchange BALs. From the hard fork that activates this KIP, the header commits the BAL hash, the size of a BAL is bounded, and validators agree on the reads and writes of a proposed block.
+This KIP defines the Kaia block access list (BAL): the changes a block makes to the state, step by step. It follows [EIP-7928](#references), adds the Kaia account fields, account deletions, and storage clears, and leaves out the reads. It also defines how a node validates a BAL it did not produce and how nodes exchange BALs. From the hard fork that activates this KIP, the header commits the BAL hash, the size of a BAL is bounded, and validators agree on the reads and writes of a proposed block.
 
 ## Motivation
 
@@ -33,10 +33,12 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 
 ### Definition
 
-A BAL records how one block changes the state. Applying the BAL of block `N` to its parent state gives the state of block `N`, and the state after any of its steps, without executing the block. It is a `BlockAccessList`, encoded as RLP: one `AccountChanges` for each account the block changed, sorted by address.
+A BAL records how one block changes the state. Applying the BAL of block `N` to its parent state gives the state of block `N`, and the state after any of its steps, without executing the block. It is a `BlockAccessList`, encoded as RLP, holding one `AccountChanges` for each account the block changed, sorted by address.
 
 ```go
-type BlockAccessList []AccountChanges
+type BlockAccessList struct {
+    Accounts []AccountChanges
+}
 ```
 
 **Steps.** A block with `n` transactions is executed in `n+2` steps, in order, each on the state the previous one left. Each step has an index, from `0` to `n+1`:
@@ -52,24 +54,33 @@ EIP-7928 calls the index of a step the block access index.
 ```go
 type AccountChanges struct {
     Address        common.Address
-    StorageChanges []SlotChanges          // one list for each storage slot
-    StorageReads   []*uint256.Int         // empty, kept for EIP-7928
-    BalanceChanges []Change[*uint256.Int]
-    NonceChanges   []Change[uint64]
-    CodeChanges    []Change[[]byte]
-    AccountRecords []Change[AccountRecord]
-    Resets         []uint32
+    StorageChanges []SlotChanges   // one list for each storage slot
+    StorageReads   []common.Hash   // empty, kept for EIP-7928
+    BalanceChanges []BalanceChange
+    NonceChanges   []NonceChange
+    CodeChanges    []CodeChange
+    AccountRecords []AccountRecord
+    Deleted        []uint32
+    StorageCleared []uint32
 }
 ```
 
-The first six fields and every integer encoding are those of EIP-7928. `AccountRecords` and `Resets` are added by this KIP. The kinds of change are:
+The first six fields follow EIP-7928, except that slots and storage values are 32-byte hashes. `AccountRecords`, `Deleted`, and `StorageCleared` are added by this KIP. The kinds of change are:
 
 - **Balance, nonce, code**: the value after the step, with the index of the step.
 
   ```go
-  type Change[T any] struct {
-      Index uint32 // the index of the step
-      Value T      // the value after the step
+  type BalanceChange struct {
+      BlockAccessIndex uint32 // the index of the step
+      PostBalance      *big.Int
+  }
+  type NonceChange struct {
+      BlockAccessIndex uint32
+      NewNonce         uint64
+  }
+  type CodeChange struct {
+      BlockAccessIndex uint32
+      NewCode          []byte
   }
   ```
 
@@ -77,8 +88,12 @@ The first six fields and every integer encoding are those of EIP-7928. `AccountR
 
   ```go
   type SlotChanges struct {
-      Slot    *uint256.Int
-      Changes []Change[*uint256.Int]
+      Slot    common.Hash
+      Changes []StorageChange
+  }
+  type StorageChange struct {
+      BlockAccessIndex uint32
+      NewValue         common.Hash
   }
   ```
 
@@ -86,18 +101,20 @@ The first six fields and every integer encoding are those of EIP-7928. `AccountR
 
   ```go
   type AccountRecord struct {
-      Type          uint8  // 0: legacy, 1: externally owned, 2: smart contract
-      HumanReadable bool
-      Key           []byte // the RLP encoding of the AccountKey; empty for a legacy account
-      CodeInfo      uint8  // code format and VM version; 0 if the account has none
+      BlockAccessIndex uint32
+      Type             uint8  // 0: legacy, 1: externally owned, 2: smart contract
+      HumanReadable    bool
+      Key              []byte // the RLP encoding of the AccountKey; empty for a legacy account
+      CodeInfo         uint8  // code format and VM version; 0 if the account has none
   }
   ```
 
-- **Reset**: the step deleted the account, or created it again while it existed. Only the index is held. Every earlier value of the account, including its storage, no longer applies. A deletion and a recreation in the same step are one reset.
+- **Deletion**: the step deleted an account that existed. Only the index is held. Every earlier value of the account, including its storage, no longer applies, and changes with the same index come from creating it again later in the step.
+- **Storage clear**: the step created again an account that existed, without deleting it, so its storage starts empty. Only the index is held. Every slot the step writes is recorded, even with its earlier value, and so is the account record.
 
-An account that does not exist has no account record. So a new account always has an account record change, and a reset without one is a deletion.
+An account that does not exist has no account record, so a new account always has an account record change.
 
-Every list of changes, and `Resets`, is sorted by index, with at most one entry per index.
+Every list of changes, `Deleted`, and `StorageCleared` is sorted by index, with at most one entry per index.
 
 ### Generation
 
@@ -105,7 +122,7 @@ Every node that executes a block MUST generate its BAL as follows. Block `0` is 
 
 `bal` holds the `AccountChanges` of each account; the BAL is these, sorted as in Definition. Only values that end a step different from their base are recorded. A node records each step `i`, from `0` to `n+1`, in three stages:
 
-1. Execute step `i`, noting each account it touches: whether it reset the account, and which storage slots it wrote.
+1. Execute step `i`, noting each account it touches: whether it deleted the account or created it again, and which storage slots it wrote.
 
    ```go
    touched := execute(i)
@@ -119,18 +136,22 @@ Every node that executes a block MUST generate its BAL as follows. Block `0` is 
    }
    ```
 
-3. Compare the account at the end of step `i` with its base, and record each value that differs. The base is the account at the end of step `i-1`, or an empty account if step `i` reset it.
+3. Compare the account at the end of step `i` with its base, and record each value that differs. The base is the account at the end of step `i-1`: empty after a deletion, and without storage or account record after a storage clear.
 
    ```go
    func record(i int, account Address, touch Touch) {
        base, now := stateAt(i-1, account), stateAt(i, account) // stateAt(-1, ·) is the parent state
-       if touch.Reset {
-           bal[account].Resets = append(bal[account].Resets, i)
-           base = Account{} // a reset drops every earlier value, including storage
+       if touch.Deleted && base.Exists() {
+           bal[account].Deleted = append(bal[account].Deleted, i)
+           base = Account{} // later values in the step come from creating it again
+       }
+       if touch.Recreated && base.Exists() {
+           bal[account].StorageCleared = append(bal[account].StorageCleared, i)
+           base.Storage, base.Record = nil, nil // nil differs from any value, so these are always recorded
        }
        for _, v := range values(touch) { // balance, nonce, code, account record, each slot in touch.Slots
            if now.Get(v) != base.Get(v) {
-               bal[account].Append(v, Change{i, now.Get(v)}) // to the list of v, e.g. BalanceChanges
+               bal[account].Append(v, i, now.Get(v)) // to the list of v, e.g. BalanceChanges
            }
        }
    }
@@ -142,7 +163,7 @@ Every node that executes a block MUST generate its BAL as follows. Block `0` is 
 bal_hash = keccak256(rlp(bal))
 ```
 
-The BAL of a block that changes nothing encodes to `0xc0`, and its hash is `0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347`.
+The BAL of a block that changes nothing encodes to `0xc1c0`, and its hash is `0x959684cc863003d5ac5cb31bcf5baf7e1b4fc60963fcc36fbc1bf4394a0e2e3c`.
 
 **Checks.** A BAL that fails either check is invalid:
 
@@ -159,6 +180,8 @@ type Header struct {
     BlockAccessListHash common.Hash // new field
 }
 ```
+
+**Computation cost.** From `FORK_BLOCK`, the computation cost of the opcodes that the transactions of a block execute MUST total at most `400,000,000`. A block producer leaves out a transaction that would cross it. The value is provisional: it scales the per-transaction limit of `150,000,000`, set for 150 ms, to the 400 ms a proposer spends executing a block, and is to be set again from measurements.
 
 **Before the hard fork.** For a block before `FORK_BLOCK`, the state root does not prove the BAL: it proves only the end state, and two BALs that differ after intermediate steps can give the same root. A node uses such a BAL only if it passes the checks and one of the following holds:
 
@@ -202,8 +225,7 @@ full_bal_hash = keccak256(rlp(full_bal))
 
 **Rules.**
 
-- The proposer MUST execute the block and send its full BAL to the validators in a `FullBAL` consensus message, signed as `PRE-PREPARE` is, before `PRE-PREPARE`. Another KIP MAY carry the full BAL in parts instead, such as with proposal fragments.
-- `PRE-PREPARE` MUST carry `full_bal_hash`, in a field appended after its existing optional fields:
+- `PRE-PREPARE` MUST carry `full_bal_hash` in `Parts`, a field appended after its existing optional fields, as a part of kind `1` with 32 bytes of data. A node ignores parts of a kind it does not know; the kinds a node needs to get the block are enabled by a hard fork. Before `FORK_BLOCK`, `Parts` is empty and not encoded.
 
   ```go
   type Preprepare struct {
@@ -211,14 +233,19 @@ full_bal_hash = keccak256(rlp(full_bal))
       Proposal               Proposal
       RoundChangeCertificate []*Message
       PreparedMessages       []*Message
-      FullBALHash            common.Hash // new field
+      Parts                  []Part // new field
+  }
+  type Part struct {
+      Kind uint64
+      Data []byte
   }
   ```
 
-- A validator accepts `FullBAL` only from the proposer of the current round, and treats a proposal whose full BAL it has not received as not yet received.
-- A validator MAY use the full BAL before and while executing the block. How it executes is not part of this KIP.
 - A proposal is valid only if executing the block gives the full BAL whose hash is `full_bal_hash`. A validator MUST NOT send `COMMIT` for a proposal that is not.
-- The full BAL MUST have at most `MAX_FULL_BAL_ENTRIES` entries, counted as in the Size check, with each slot in `StorageReads` and each account only read counting as one more. The value is to be set. A block producer leaves out a transaction that would cross it.
+- The proposer MAY send BAL data with the proposal, such as in proposal fragments, so that validators can load state ahead and execute in parallel. BAL data has the form of a full BAL, but its content is left to implementations: validators agree only on `full_bal_hash`.
+- A validator does not vote in the round for a proposal unless:
+  - its BAL data has at most `65,536` entries, counted as in the Size check, with each slot in `StorageReads` and each account only read counting as one more;
+  - the RLP encodings of its transactions and of its BAL data total at most `11,534,336` bytes, 1 MiB under the largest consensus message.
 - The reads are not committed in the header and not stored with the block.
 
 ## Rationale
@@ -228,7 +255,8 @@ full_bal_hash = keccak256(rlp(full_bal))
 | | EIP-7928 | This KIP |
 | :--- | :--- | :--- |
 | Values kept | after each block access index | after each block access index |
-| Kaia-only fields | none | `AccountRecords`, `Resets` |
+| Encoding | a list of account changes; slots and values as integers | a struct holding that list; slots and values as 32-byte hashes |
+| Kaia-only fields | none | `AccountRecords`, `Deleted`, `StorageCleared` |
 | Kinds recorded | writes and reads | writes; reads only in consensus |
 | Size bound | `bal_items <= block_gas_limit // ITEM_COST` | at most 32,768 write entries, from `FORK_BLOCK` |
 | Header commitment | the BAL hash in the header | the BAL hash in the header, from `FORK_BLOCK` |
@@ -237,18 +265,18 @@ full_bal_hash = keccak256(rlp(full_bal))
 
 The contents must differ from EIP-7928 in two ways:
 
-- **Resets.** Ethereum uses BALs only after EIP-6780, from which `SELFDESTRUCT` no longer deletes an existing account. Kaia BALs start at block `1`, so they also cover blocks before Kaia adopted EIP-6780, where accounts were deleted and created again. Without resets, applying such a BAL would not give the state.
+- **Deletions and storage clears.** Ethereum uses BALs only after EIP-6780, from which `SELFDESTRUCT` no longer deletes an existing account. Kaia BALs start at block `1`, so they also cover blocks before Kaia adopted EIP-6780, where accounts were deleted and created again. Without these, applying such a BAL would not give the state.
 - **Writes only.** Rebuilding a state needs no reads. Leaving them out makes the BAL smaller and keeps read rules, which depend on execution details, out of the chain. Validators still agree on reads, as defined in Consensus.
 
 JSON-RPC stays compatible with Ethereum tools:
 
-- `eth_getBlockAccessList` returns a BAL in the JSON form of the Ethereum execution APIs, without `AccountRecords` and `Resets`, which that form has no place for, and with `storageReads` empty.
-- `kaia_getBlockAccessList` returns the same JSON with `accountRecords` and `resets` added.
+- `eth_getBlockAccessList` returns a BAL in the JSON form of the Ethereum execution APIs, without `AccountRecords`, `Deleted`, and `StorageCleared`, which that form has no place for, and with `storageReads` empty.
+- `kaia_getBlockAccessList` returns the same JSON with `accountRecords`, `deleted`, and `storageCleared` added.
 
 ### Reads in consensus
 
-- **Exact match.** A larger full BAL lets a proposer make validators load state they do not need, and a smaller one breaks the plan a validator made from it. An exact match is the simplest rule and leaves room for neither.
-- **Execution is not specified.** Clients can load ahead or execute in parallel in many ways, and the best way changes as clients improve. Consensus needs only the same input and the same result.
+- **Exact match.** The full BAL must match exactly, so a proposer cannot claim reads or writes the block does not make.
+- **Hash only.** Validators agree on `full_bal_hash`, not on the BAL data sent with a proposal. The data only helps execution, and what helps most changes as clients improve, for example leaving out changes a validator can predict, such as those of value transfers.
 
 ### Foundation hashes
 
@@ -256,7 +284,7 @@ A node that answers past state queries from the current state and BALs can take 
 
 ## Backwards Compatibility
 
-Only the header field, the Size check, and Consensus need the hard fork, from `FORK_BLOCK`. Everything else applies as soon as a node implements it, for every block from block `1`, and changes no block, header, transaction, or state transition. Nodes on `kaia/68` or lower keep working and are not sent the new messages. From `FORK_BLOCK`, nodes that do not implement the hard fork rules cannot follow the chain.
+Only the header field, the Size and computation cost checks, and Consensus need the hard fork, from `FORK_BLOCK`. Everything else applies as soon as a node implements it, for every block from block `1`, and changes no block, header, transaction, or state transition. Nodes on `kaia/68` or lower keep working and are not sent the new messages. From `FORK_BLOCK`, nodes that do not implement the hard fork rules cannot follow the chain.
 
 The encoding, the contents, and the BAL hash MUST NOT change once BAL hashes of past blocks are published or committed.
 
@@ -273,8 +301,7 @@ To be linked.
 - **Foundation hashes.** A node that uses foundation hashes trusts the foundation for intermediate values. A node that does not want this executes the blocks itself.
 - **Form.** A block with more than one valid BAL encoding would have more than one BAL hash, and a correct BAL could fail the comparison with a trusted hash.
 - **Size.** Before `FORK_BLOCK`, a block producer is not bound by the entry limit. Decoders SHOULD stop decoding a BAL from a peer once it exceeds the limit.
-- **Slow proposals.** A proposer can send a full BAL that is valid but slow to use, up to `MAX_FULL_BAL_ENTRIES`.
-- **Withheld full BAL.** A proposer can send `PRE-PREPARE` without `FullBAL`. Validators then do not vote, and the round changes as for a missing proposal.
+- **BAL data.** BAL data that is wrong, slow to use, or missing only slows validators, within the limits above: they still execute the block and check `full_bal_hash`.
 - **Equivocation.** `full_bal_hash` in `PRE-PREPARE` binds the proposal to one full BAL, so a proposer cannot send different lists to different validators unnoticed.
 
 ## References
